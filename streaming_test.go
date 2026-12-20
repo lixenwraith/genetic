@@ -615,3 +615,28 @@ func BenchmarkStreaming_ProposeComplete(b *testing.B) {
 		e.CompleteEvaluation(id, g[0])
 	}
 }
+
+// BenchmarkStreaming_ProposeCompleteFromEveryThread is the propose and report
+// path from every thread at once, through the engine's one lock
+func BenchmarkStreaming_ProposeCompleteFromEveryThread(b *testing.B) {
+	cfg := DefaultStreamingConfig()
+	cfg.Seed = 7
+	bounds := []ParameterBounds{{Min: 0, Max: 1}, {Min: 0, Max: 1}}
+	e := NewStreamingEngine[[]float64, float64](
+		func(rng *rand.Rand) []float64 { return []float64{rng.Float64(), rng.Float64()} },
+		&TournamentSelector[[]float64, float64]{TournamentSize: 3},
+		&UniformCombiner[[]float64, float64, float64]{MixProbability: 0.5},
+		&BoundedPerturbator{Bounds: bounds},
+		SliceCloner[[]float64, float64]{},
+		cfg,
+	)
+	e.SetEqual(slices.Equal[[]float64])
+	e.Start()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			g, id := e.Propose()
+			e.CompleteEvaluation(id, g[0])
+		}
+	})
+}
