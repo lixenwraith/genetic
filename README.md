@@ -72,7 +72,7 @@ permutations, trees and strings work as long as the operators match.
 
 ```go
 type InitializerFunc[S Solution]            func(rng *rand.Rand) S
-type EvaluatorFunc[S Solution, F Numeric]   func(solution S) F
+type EvaluatorFunc[S Solution, F Numeric]   func(ctx context.Context, solution S) F
 type TerminationFunc[S Solution, F Numeric] func(pool *Pool[S, F], iteration int) bool
 type DiversityFunc[S Solution, F Numeric]   func(members []Candidate[S, F]) float64
 type EqualFunc[S Solution]                  func(a, b S) bool
@@ -263,8 +263,8 @@ The `Cloner` argument decides who owns what:
 only when the caller provably reads the genotype and discards it before the next
 `Propose`. `Reevaluate`, `Best`, `Snapshot` and `Checkpoint` clone under the
 same rule. With a cloner, buffers the archive drops and evaluations the host
-abandons are reused for later offspring, so a steady host allocates nothing per
-proposal.
+abandons are reused for later offspring; a proposal allocates the copy its
+caller keeps, and each transition the stats it publishes.
 
 ### Diversity
 
@@ -340,8 +340,9 @@ evaluations with the slots they occupy, partial-generation outcome count, next
 ID, eviction counter and running state. `Restore` validates the complete value
 before changing the engine, refusing a mismatch with `ErrInvalidStreamingState`,
 and `ValidateState` runs that check alone, to preflight several engines before
-restoring any. The destination must use the same normalized configuration and
-equivalent initializer, operators and hooks. The state is plain generic data and
+restoring any. The destination must use the same normalized configuration, but
+for `Parallelism`, which the streaming engine never reads, and equivalent
+initializer, operators and hooks. The state is plain generic data and
 standard-library `encoding/json` can encode it when the solution type can be
 encoded. `StreamingStateVersion` names the layout; a checkpoint of another
 version is refused.
@@ -364,10 +365,13 @@ history := e.History()   // PoolStats per generation
 Each generation carries the sorted head over as elites (`EliteCount`), fills the
 rest by selection → recombination → mutation, scores the new members, then
 re-sorts. Solution *generation* is serial because `*rand.Rand` is not
-goroutine-safe; *scoring* runs on a worker set of `Parallelism` goroutines over
-one atomic index, so **the evaluator must be goroutine-safe when
-`Parallelism > 1`**. The result does not depend on `Parallelism`. `Run` honours
-context cancellation between generations. The batch engine takes no `Cloner`:
+goroutine-safe; *scoring* runs on a budget of workers, so **the evaluator is
+called from as many goroutines at once as the budget holds**, and one not safe
+to call so runs at a `Parallelism` of 1, its candidates in turn. The result does
+not depend on the budget. `Run` sees its context's end inside a generation: the
+evaluator's `ctx` is done, no further candidate starts, and the generation is
+left unbred, the pool as the last whole one left it, so the next `Run` breeds it
+as an unbroken run would. The batch engine takes no `Cloner`:
 `Best` and the returned `Pool` alias engine memory, and the buffers of the
 members a generation replaces are written over by the next generation's
 offspring, so a terminator or a caller between runs copies what it keeps. A
@@ -379,7 +383,7 @@ Four hooks serve a search that a render or a model sits inside:
 ```go
 e.SetSeeds(seeds)                      // candidates that open the first generation
 e.SetSchedule(genetic.AdaptiveStrength[float64](0.15, 0.1, 0.01, 0.4, 1.5))
-eval := genetic.Memoize(key, slowEval) // scores a genome once
+eval := genetic.Memoize(key, slowEval) // scores a genome once, in flight too
 st, err := e.Checkpoint()              // after a Run; e.Restore(st) continues it
 ```
 
@@ -390,14 +394,50 @@ generation's mutation rate and strength from the pool's stats before each step;
 `AdaptiveStrength` is the one-fifth rule, the strength multiplied by `factor`
 after a generation that bettered the best score and divided by it after one
 that did not, held between `lo` and `hi`. `Memoize` wraps an evaluator with a
-cache by a genome key, safe under `Parallelism > 1`, holding every key it
-scored. `Checkpoint` is the engine after a `Run`: its configuration, members,
-generation, history, the knobs in force and the random stream's position
-(`EngineState`); `Restore` into an engine built the same way makes the next
-`Run` pick up at that generation, so a run stopped and restored ends where an
-unbroken one ends. `Members` alias engine memory, so copy them before running
-the source engine on. A state of another layout, configuration or pool size is
-refused with `ErrInvalidEngineState`.
+cache by a genome key and scores a key once: a call for a key in flight waits
+for its score, lending its seat to the budget meanwhile, and a score whose
+`ctx` was done as it ended is not kept. It holds every key it kept, and calls
+`key` from as many goroutines at once as the evaluator. `Checkpoint` is the
+engine after a `Run`: its configuration, members, generation, history, the knobs
+in force and the random stream's position (`EngineState`); `Restore` into an
+engine built the same way makes the next `Run` pick up at that generation, so a
+run stopped and restored ends where an unbroken one ends. `Members` alias engine
+memory, so copy them before running the source engine on. A state of another
+layout, configuration (`Parallelism` aside) or pool size is refused with
+`ErrInvalidEngineState`.
+
+### Workers
+
+A budget is a number of goroutines that loops share; `Run` scores on one, and an
+evaluation in parts lends its parts the same seats:
+
+```go
+eval := func(ctx context.Context, g []float64) float64 {
+    counts := make([]float64, len(parts))
+    genetic.Parallel(ctx, len(parts), func(ctx context.Context, i int) {
+        counts[i] = score(g, parts[i])   // at once on the budget's free seats
+    })
+    return sum(counts)                   // in order, so a score is the same to the bit
+}
+e := genetic.NewEngine[[]float64, float64](eval, initializer, selector, combiner, perturbator, cfg)
+ctx = genetic.WithWorkers(ctx, 0)        // the threads the process is given
+pool, err := e.Run(ctx)                  // candidates and their parts on one budget
+```
+
+`Parallel` runs a loop's iterations on its caller and on as many more goroutines
+as the budget has free, never more at once than its size, and returns when all
+have returned; under a context with no budget it runs them in order on the
+caller, and once the context is done no further one starts. A caller outside
+every loop takes a seat for itself. A loop's caller takes its own iterations
+first, then helps loops as deep as its own or deeper until its own are done; a
+helper takes the deepest first, then the oldest, so the candidates started end
+first and few are in flight, each on every free seat: eleven candidates of 200
+parts keep 24 workers on their parts through a generation, the first and the
+last alike. While work waits a first helper starts, and the rest of the free
+seats once it finds work still waiting, then at once for as long as helpers do,
+so an evaluator that ends before a helper can start starts one. Without a budget
+in its context `Run` makes one of `Parallelism` workers, the threads the process
+is given at 0.
 
 ---
 
@@ -469,9 +509,9 @@ representatives in use.
 
 `EngineConfig` is shared; `StreamingConfig` embeds it. Take a defaults value and
 override fields — never build one from zero. `Normalize` replaces zero sizes
-and budgets with defaults and raises `Parallelism` and `MinOutcomesPerGen` to 1,
-but keeps a zero `PerturbationRate` or `PerturbationStrength`, so a zero config
-never mutates.
+and budgets with defaults, raises `MinOutcomesPerGen` to 1 and a negative
+`Parallelism` to 0, but keeps a zero `PerturbationRate` or
+`PerturbationStrength`, so a zero config never mutates.
 
 ```go
 cfg := genetic.DefaultStreamingConfig()
@@ -486,7 +526,7 @@ cfg.Seed = 0xC0FFEE
 | `PerturbationRate` | 0.2 | Per-element mutation probability, clamped to [0,1] |
 | `PerturbationStrength` | 0.15 | Mutation sigma as a fraction of element range, clamped to [0,1] |
 | `MaxIterations` | 1000 | Batch engine generation cap |
-| `Parallelism` | 4 | Batch engine evaluator workers |
+| `Parallelism` | 0 | Batch engine's budget where `Run`'s context carries none, 0 for the threads the process is given; at 1 its candidates are scored in turn |
 | `Seed` | 0 | PCG seed; every value including 0 is reproducible |
 | `RefillMode` | `RefillDeterministic` | Full deterministic refill; opt into `RefillTimeBudget` only when scheduling-dependent streams are acceptable |
 | `TickBudget` | 500µs | Wall-clock cap for `RefillTimeBudget`; ignored by deterministic refills |
@@ -821,8 +861,8 @@ whole point of the streaming model.
 ## Gotchas
 
 - Build config from `DefaultConfig()` / `DefaultStreamingConfig()`. A zero
-  `StreamingConfig` gets default sizes, `Parallelism` and `MinOutcomesPerGen`
-  of 1, and zero mutation rate and strength.
+  `StreamingConfig` gets default sizes, a `MinOutcomesPerGen` of 1, and zero
+  mutation rate and strength; a zero `EngineConfig` scores on every thread.
 - `EliteCount` does nothing in the streaming engine.
 - Without `SetEqual` the streaming archive converges to copies of one genotype;
   `Diversity` reads 0 and `AverageScore` equals `BestScore` long before the
@@ -839,7 +879,8 @@ whole point of the streaming model.
   `Stats` does not touch solutions at all. Prefer `Stats` for telemetry.
 - `RefillTimeBudget` intentionally weakens seeded reproducibility; deterministic
   refill is the default.
-- The batch `Engine`'s evaluator runs concurrently when `Parallelism > 1`, and
-  its pool is rewritten in place each generation: copy what a terminator keeps.
+- The batch `Engine`'s evaluator runs concurrently unless `Parallelism` is 1,
+  and its pool is rewritten in place each generation: copy what a terminator
+  keeps.
 - `RouletteSelector` and `NPointCombiner` carry scratch buffers; do not share
   one instance across engines.

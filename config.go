@@ -10,7 +10,7 @@ const (
 	DefaultPerturbationRate     = 0.2
 	DefaultPerturbationStrength = 0.15
 	DefaultMaxIterations        = 1000
-	DefaultParallelism          = 4
+	DefaultParallelism          = 0
 	DefaultTickBudget           = 500 * time.Microsecond
 	DefaultProposalCapacity     = 32
 	DefaultMinOutcomesPerGen    = 5
@@ -42,7 +42,10 @@ type EngineConfig struct {
 	// PerturbationStrength is the mutation sigma as a fraction of the element range
 	PerturbationStrength float64
 	MaxIterations        int
-	Parallelism          int
+	// Parallelism sizes the budget a batch engine's Run scores on, 0 for the
+	// threads the process is given, where its ctx carries none (WithWorkers);
+	// at 1 candidates are scored in turn under either. No result depends on it
+	Parallelism int
 	// Seed fixes the PCG stream; the caller owns reproducibility and 0 is a valid seed
 	Seed uint64
 }
@@ -74,9 +77,16 @@ func (c EngineConfig) Normalize() EngineConfig {
 	if c.MaxIterations < 1 {
 		c.MaxIterations = DefaultMaxIterations
 	}
-	if c.Parallelism < 1 {
-		c.Parallelism = 1
+	if c.Parallelism < 0 {
+		c.Parallelism = 0
 	}
+	return c
+}
+
+// unworked is c as a checkpoint is matched to it: without Parallelism, which
+// moves no result
+func (c EngineConfig) unworked() EngineConfig {
+	c.Parallelism = 0
 	return c
 }
 
@@ -126,6 +136,11 @@ func (c StreamingConfig) Normalize() StreamingConfig {
 	if c.MinOutcomesPerGen < 1 {
 		c.MinOutcomesPerGen = 1
 	}
+	return c
+}
+
+func (c StreamingConfig) unworked() StreamingConfig {
+	c.EngineConfig = c.EngineConfig.unworked()
 	return c
 }
 

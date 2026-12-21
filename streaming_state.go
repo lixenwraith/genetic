@@ -158,7 +158,7 @@ func (e *StreamingEngine[S, F]) validateState(state StreamingState[S, F]) (*rand
 	e.mu.Lock()
 	ranked := e.rank != nil
 	e.mu.Unlock()
-	if state.Config != e.cfg {
+	if state.Config.unworked() != e.cfg.unworked() {
 		return invalid("configuration does not match destination engine")
 	}
 	source := rand.NewPCG(0, 0)

@@ -4,7 +4,10 @@
 // synchronous evaluator, and the operators both share. Standard library only.
 package genetic
 
-import "math/rand/v2"
+import (
+	"context"
+	"math/rand/v2"
+)
 
 // Solution is any candidate encoding
 type Solution any
@@ -47,8 +50,12 @@ type PoolStats[F Numeric] struct {
 }
 
 type (
-	InitializerFunc[S Solution]            func(rng *rand.Rand) S
-	EvaluatorFunc[S Solution, F Numeric]   func(solution S) F
+	InitializerFunc[S Solution] func(rng *rand.Rand) S
+	// EvaluatorFunc scores a solution under the Run's ctx, done once the run is
+	// stopped and carrying the workers a score in parts lends its parts through
+	// Parallel. The batch engine calls it from as many goroutines at once as its
+	// budget holds (Run): one not safe to call so runs at a Parallelism of 1
+	EvaluatorFunc[S Solution, F Numeric]   func(ctx context.Context, solution S) F
 	TerminationFunc[S Solution, F Numeric] func(pool *Pool[S, F], iteration int) bool
 	DiversityFunc[S Solution, F Numeric]   func(members []Candidate[S, F]) float64
 	// EqualFunc reports whether two solutions are the same genotype; slices.Equal

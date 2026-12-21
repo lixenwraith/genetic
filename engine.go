@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
-	"sync/atomic"
 )
 
 // defaultSeed restates vmath.Golden64, since this package imports only the
@@ -19,7 +18,7 @@ var ErrNoCandidates = errors.New("genetic: pool is empty")
 
 // Engine runs a generational GA with synchronous evaluation.
 // Use StreamingEngine when scoring is asynchronous and caller-driven.
-// The evaluator must be goroutine-safe when Parallelism exceeds 1
+// Its evaluator is called from as many goroutines at once as Run's budget holds
 type Engine[S Solution, F Numeric] struct {
 	evaluator   EvaluatorFunc[S, F]
 	initializer InitializerFunc[S]
@@ -35,9 +34,15 @@ type Engine[S Solution, F Numeric] struct {
 	pcg     *rand.PCG
 	rng     *rand.Rand
 	started bool
+	// resume says a stop broke the generation off: bred again, it has had its
+	// terminator's turn and its schedule's knobs
+	resume bool
 	// rate and strength are the mutation knobs in force, the config's until a
 	// schedule moves them
 	rate, strength float64
+	// scoring is what evaluate scores, at score's index
+	scoring []Candidate[S, F]
+	score   func(context.Context, int)
 
 	pool    Pool[S, F]
 	version uint64
@@ -73,7 +78,11 @@ func NewEngine[S Solution, F Numeric](
 		parents:     make([]Candidate[S, F], 2),
 		buf:         make([]S, 2),
 		next:        make([]Candidate[S, F], 0, cfg.PoolSize),
-		history:     make([]PoolStats[F], 0, cfg.MaxIterations),
+		history:     make([]PoolStats[F], 0, min(cfg.MaxIterations, 1024)),
+	}
+	e.score = func(ctx context.Context, i int) {
+		m := &e.scoring[i]
+		m.Score = e.evaluator(ctx, m.Data)
 	}
 	e.free.init(cfg.PoolSize)
 	return e
@@ -111,48 +120,91 @@ func AdaptiveStrength[F Numeric](rate, start, lo, hi, factor float64) ScheduleFu
 }
 
 // Memoize wraps an evaluator with a cache by genome key, for a search whose
-// candidates repeat and whose evaluation is dear; it holds every key it scored,
-// and two workers may score one key at once.
+// candidates repeat and whose evaluation is dear. It scores a key once: a call
+// for a key in flight waits for its score, lending its seat meanwhile, and a
+// score whose ctx was done as it ended is not kept. It holds every key it kept,
+// and calls key from as many goroutines at once as the evaluator is called.
 func Memoize[S Solution, F Numeric](key func(S) string, eval EvaluatorFunc[S, F]) EvaluatorFunc[S, F] {
+	type flight struct {
+		done chan struct{}
+		v    F
+		kept bool
+	}
+	var seen sync.Map // every score kept, read with no lock
 	var mu sync.Mutex
-	seen := make(map[string]F)
-	return func(s S) F {
+	flying := make(map[string]*flight)
+	first := func(ctx context.Context, s S, k string, f *flight) F {
+		defer func() { // also where eval panics, so no wait outlives it
+			mu.Lock()
+			if f.kept {
+				seen.Store(k, f.v)
+			}
+			delete(flying, k)
+			mu.Unlock()
+			close(f.done)
+		}()
+		f.v = eval(ctx, s)
+		f.kept = ctx.Err() == nil
+		return f.v
+	}
+	return func(ctx context.Context, s S) F {
 		k := key(s)
-		mu.Lock()
-		v, ok := seen[k]
-		mu.Unlock()
-		if ok {
-			return v
+		for {
+			if v, ok := seen.Load(k); ok {
+				return v.(F)
+			}
+			mu.Lock()
+			if v, ok := seen.Load(k); ok {
+				mu.Unlock()
+				return v.(F)
+			}
+			f, ok := flying[k]
+			if !ok {
+				f = &flight{done: make(chan struct{})}
+				flying[k] = f
+			}
+			mu.Unlock()
+			if !ok {
+				return first(ctx, s, k, f)
+			}
+			wait(ctx, f.done)
+			if f.kept || ctx.Err() != nil {
+				return f.v
+			}
 		}
-		v = eval(s)
-		mu.Lock()
-		seen[k] = v
-		mu.Unlock()
-		return v
 	}
 }
 
-// Run evolves until MaxIterations, the terminator, or context cancellation.
-// The pool it returns is engine memory, rewritten by the next Run
+// Run evolves until MaxIterations, the terminator, or ctx's end, which it sees
+// inside a generation too: one broken off is left unbred, the pool as the last
+// whole one left it, and the next Run breeds it as an unbroken run would. Its
+// evaluator runs on the workers ctx carries (WithWorkers), or on Parallelism
+// of its own. The pool it returns is engine memory, rewritten by the next Run
 func (e *Engine[S, F]) Run(ctx context.Context) (*Pool[S, F], error) {
+	if s, _ := ctx.Value(budgetKey{}).(*seat); s == nil && e.cfg.Parallelism != 1 {
+		ctx = WithWorkers(ctx, e.cfg.Parallelism)
+	}
 	if !e.started {
-		e.initialize()
+		if !e.initialize(ctx) {
+			return &e.pool, ctx.Err()
+		}
 		e.started = true
 	}
-
 	for e.pool.Generation < e.cfg.MaxIterations {
-		select {
-		case <-ctx.Done():
+		if err := ctx.Err(); err != nil {
+			return &e.pool, err
+		}
+		if !e.resume {
+			if e.terminator != nil && e.terminator(&e.pool, e.pool.Generation) {
+				break
+			}
+			if e.schedule != nil {
+				e.rate, e.strength = e.schedule(e.pool.Generation, e.pool.Stats)
+			}
+		}
+		if e.resume = !e.step(ctx); e.resume {
 			return &e.pool, ctx.Err()
-		default:
 		}
-		if e.terminator != nil && e.terminator(&e.pool, e.pool.Generation) {
-			break
-		}
-		if e.schedule != nil {
-			e.rate, e.strength = e.schedule(e.pool.Generation, e.pool.Stats)
-		}
-		e.step()
 		e.history = append(e.history, e.pool.Stats)
 	}
 	return &e.pool, nil
@@ -199,7 +251,7 @@ func (e *Engine[S, F]) Restore(st EngineState[S, F]) error {
 	switch {
 	case st.Version != EngineStateVersion:
 		return fmt.Errorf("%w: version %d, want %d", ErrInvalidEngineState, st.Version, EngineStateVersion)
-	case st.Config != e.cfg:
+	case st.Config.unworked() != e.cfg.unworked():
 		return fmt.Errorf("%w: another configuration", ErrInvalidEngineState)
 	case len(st.Members) != e.cfg.PoolSize:
 		return fmt.Errorf("%w: %d members, want %d", ErrInvalidEngineState, len(st.Members), e.cfg.PoolSize)
@@ -211,7 +263,7 @@ func (e *Engine[S, F]) Restore(st EngineState[S, F]) error {
 	e.pool.Generation = st.Generation
 	e.history = append(e.history[:0], st.History...)
 	e.rate, e.strength = st.Rate, st.Strength
-	e.started = true
+	e.started, e.resume = true, false
 	e.free.clear()
 	e.finish()
 	return nil
@@ -228,9 +280,11 @@ func (e *Engine[S, F]) Best() (Candidate[S, F], error) {
 // History returns per-generation statistics
 func (e *Engine[S, F]) History() []PoolStats[F] { return e.history }
 
-// initialize seeds the pool. Solutions are generated serially because rng is
-// not goroutine-safe; scoring is parallel
-func (e *Engine[S, F]) initialize() {
+// initialize seeds the pool, reporting whether ctx let it be scored whole.
+// Solutions are generated serially because rng is not goroutine-safe; scoring
+// is parallel
+func (e *Engine[S, F]) initialize(ctx context.Context) bool {
+	at := *e.pcg
 	members := make([]Candidate[S, F], e.cfg.PoolSize)
 	for i := range members {
 		if i < len(e.seeds) {
@@ -239,16 +293,22 @@ func (e *Engine[S, F]) initialize() {
 		}
 		members[i].Data = e.initializer(e.rng)
 	}
-	e.evaluate(members)
+	if e.evaluate(ctx, members); ctx.Err() != nil {
+		*e.pcg = at
+		return false
+	}
 
 	e.pool.Members = members
 	e.pool.Generation = 0
 	e.finish()
+	return true
 }
 
-// step builds one generation: the sorted head is carried over as elites,
-// the remainder comes from selection, recombination and mutation
-func (e *Engine[S, F]) step() {
+// step builds one generation: the sorted head is carried over as elites, the
+// remainder comes from selection, recombination and mutation. One ctx ends
+// before it is scored whole is undone, the stream put back where it began
+func (e *Engine[S, F]) step(ctx context.Context) bool {
+	at := *e.pcg
 	elite := min(e.cfg.EliteCount, len(e.pool.Members))
 	e.next = append(e.next[:0], e.pool.Members[:elite]...)
 
@@ -268,7 +328,13 @@ func (e *Engine[S, F]) step() {
 		}
 	}
 
-	e.evaluate(e.next[elite:])
+	if e.evaluate(ctx, e.next[elite:]); ctx.Err() != nil {
+		*e.pcg = at
+		for _, c := range e.next[elite:] {
+			e.free.put(c.Data)
+		}
+		return false
+	}
 	// The members this generation replaces were parents until here; their
 	// buffers take the next generation's offspring
 	for _, c := range e.pool.Members[elite:] {
@@ -277,32 +343,23 @@ func (e *Engine[S, F]) step() {
 	e.pool.Members = append(e.pool.Members[:0], e.next...)
 	e.pool.Generation++
 	e.finish()
+	return true
 }
 
-// evaluate scores candidates over a worker set bounded by Parallelism
-func (e *Engine[S, F]) evaluate(members []Candidate[S, F]) {
-	workers := min(e.cfg.Parallelism, len(members))
-	if workers <= 1 {
+// evaluate scores members on ctx's workers, or in turn at a Parallelism of 1,
+// their evaluator's own loops still on ctx's
+func (e *Engine[S, F]) evaluate(ctx context.Context, members []Candidate[S, F]) {
+	e.scoring = members
+	if e.cfg.Parallelism == 1 {
 		for i := range members {
-			members[i].Score = e.evaluator(members[i].Data)
-		}
-		return
-	}
-
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for {
-				i := int(next.Add(1)) - 1
-				if i >= len(members) {
-					return
-				}
-				members[i].Score = e.evaluator(members[i].Data)
+			if ctx.Err() == nil {
+				e.score(ctx, i)
 			}
-		})
+		}
+	} else {
+		Parallel(ctx, len(members), e.score)
 	}
-	wg.Wait()
+	e.scoring = nil
 }
 
 // finish sorts the pool by score descending and refreshes statistics

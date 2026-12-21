@@ -65,8 +65,19 @@ README instead.
   quarter less.
 - `Engine.Checkpoint`'s members alias the engine's buffers, which the next
   generation writes over: copy them before running the source engine on, as its
-  test does. `Restore` into an engine of another configuration or pool size is
-  refused rather than reshaped.
+  test does. `Restore` into an engine of another configuration, `Parallelism`
+  aside, or pool size is refused rather than reshaped.
+- A test of how many workers run at once sleeps its parts: on a runner of four
+  cores, 24 workers in flight are goroutines asleep, which the scheduler runs
+  whatever the cores; parts that spin read the cores instead
+  (`TestEngine_AScoreInPartsKeepsItsWorkersBusy`).
+- `math/rand/v2`'s `Rand` buffers nothing, so a copy of its `PCG` puts a stream
+  back where it was: a generation a stop breaks off is undone so (`step`).
+- Measured on the benchmarks and taken out: sorting a generation's (score,
+  place) keys in the members' stead gives their order, as pdqsort moves by its
+  comparisons alone, and costs 24 to 40% less alone but nothing measurable in a
+  generation; a stats snapshot allocated before the streaming engine's lock made
+  propose and report from every thread 25% slower.
 - An assignment genome under `CategoricalPerturbator` wants a rate of one over
   its length and a `MixProbability` near one, so most children differ from a
   parent by one move.
